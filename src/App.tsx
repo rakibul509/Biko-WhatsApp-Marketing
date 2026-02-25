@@ -144,9 +144,16 @@ export default function App() {
     }
   };
 
-  const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const handleCsvUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+
+    // Basic client-side validation
+    if (!file.name.toLowerCase().endsWith('.csv') && !file.name.toLowerCase().endsWith('.txt')) {
+      alert('Please upload a .csv or .txt file.');
+      if (e.target) e.target.value = '';
+      return;
+    }
 
     const formData = new FormData();
     formData.append('file', file);
@@ -155,6 +162,9 @@ export default function App() {
       const res = await fetch('/api/upload-csv', {
         method: 'POST',
         body: formData,
+        headers: {
+          'Accept': 'application/json'
+        }
       });
       
       const contentType = res.headers.get("content-type");
@@ -164,7 +174,7 @@ export default function App() {
           const errorData = await res.json();
           errorMessage = errorData.error || errorMessage;
         } else {
-          errorMessage = `Server error: ${res.status} ${res.statusText}`;
+          errorMessage = `Server error: ${res.status} ${res.statusText}. The server might be restarting or unavailable.`;
         }
         alert(errorMessage);
         return;
@@ -177,14 +187,19 @@ export default function App() {
             alert('No valid contacts found in CSV. \n\nPlease ensure your CSV has:\n1. Columns named "Name" and "Phone"\n2. OR just a list of phone numbers\n3. Valid phone numbers (at least 8 digits)');
           } else {
             setRecipients(prev => [...prev, ...data.map(c => ({ ...c, status: 'pending' }))]);
+            setMonitorLogs(prev => [...prev, {
+              timestamp: new Date().toISOString(),
+              type: 'success',
+              message: `Imported ${data.length} contacts from CSV`
+            }]);
           }
         }
       } else {
-        throw new Error("Expected JSON response from server");
+        throw new Error("Expected JSON response from server but received " + (contentType || "nothing"));
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error('CSV upload failed', error);
-      alert('An error occurred while uploading the CSV.');
+      alert(`An error occurred while uploading the CSV: ${error.message || 'Unknown error'}. Please check your internet connection and try again.`);
     } finally {
       if (e.target) e.target.value = '';
     }
@@ -208,42 +223,100 @@ export default function App() {
   };
 
   const handleLaunchCampaign = async () => {
-    if (recipients.length === 0 || !messageTemplate || whatsappStatus !== 'open') return;
+    if (recipients.length === 0) {
+      alert('Please add at least one recipient.');
+      return;
+    }
+    if (!messageTemplate.trim()) {
+      alert('Please enter a message template.');
+      return;
+    }
+    if (whatsappStatus !== 'open') {
+      alert('WhatsApp is not connected. Please scan the QR code first.');
+      return;
+    }
 
     setIsCampaignRunning(true);
     setRecipients(prev => prev.map(r => ({ ...r, status: 'pending' })));
 
     try {
-      await fetch('/api/send-campaign', {
+      const res = await fetch('/api/send-campaign', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           recipients,
           messageTemplate,
-          attachments
+          attachments: attachments.map(a => ({ url: a.url, type: a.type, name: a.name }))
         }),
       });
-    } catch (error) {
+
+      if (!res.ok) {
+        const contentType = res.headers.get("content-type");
+        let errorMessage = 'Failed to launch campaign';
+        
+        if (contentType && contentType.includes("application/json")) {
+          const errorData = await res.json();
+          errorMessage = errorData.error || errorMessage;
+        } else {
+          errorMessage = `Server error (${res.status}): ${res.statusText}. This may happen if the connection is unstable.`;
+        }
+        
+        throw new Error(errorMessage);
+      }
+      
+      setMonitorLogs(prev => [...prev, {
+        timestamp: new Date().toISOString(),
+        type: 'info',
+        message: 'Campaign started successfully'
+      }]);
+    } catch (error: any) {
       console.error('Campaign launch failed', error);
+      alert(error.message || 'Campaign launch failed. Please check the connection and try again.');
       setIsCampaignRunning(false);
     }
   };
 
-  const handleAttachment = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAttachment = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    // In a real app, we'd upload this to a server and get a URL.
-    // For this prototype, we'll use a local object URL.
-    const url = URL.createObjectURL(file);
-    const type = file.type.startsWith('image/') ? 'image' : 'document';
-    
-    setAttachments([...attachments, {
-      id: Math.random().toString(36).substr(2, 9),
-      name: file.name,
-      type,
-      url
-    }]);
+    const formData = new FormData();
+    formData.append('file', file);
+
+    try {
+      setMonitorLogs(prev => [...prev, {
+        timestamp: new Date().toISOString(),
+        type: 'info',
+        message: `Uploading attachment: ${file.name}...`
+      }]);
+
+      const res = await fetch('/api/upload-attachment', {
+        method: 'POST',
+        body: formData
+      });
+
+      if (!res.ok) throw new Error('Failed to upload attachment');
+
+      const data = await res.json();
+      
+      setAttachments(prev => [...prev, {
+        id: Math.random().toString(36).substr(2, 9),
+        name: data.name,
+        type: data.type,
+        url: data.url
+      }]);
+
+      setMonitorLogs(prev => [...prev, {
+        timestamp: new Date().toISOString(),
+        type: 'success',
+        message: `Attachment uploaded: ${file.name}`
+      }]);
+    } catch (error: any) {
+      console.error('Attachment upload failed', error);
+      alert('Failed to upload attachment: ' + error.message);
+    } finally {
+      if (e.target) e.target.value = '';
+    }
   };
 
   const removeRecipient = (index: number) => {
@@ -340,8 +413,8 @@ export default function App() {
                 <MessageSquare className="text-[#00A884] w-5 h-5" />
                 <h2 className="font-semibold">Message Template</h2>
               </div>
-              <span className={`text-xs font-medium ${messageTemplate.length > 160 ? 'text-red-500' : 'text-gray-400'}`}>
-                {messageTemplate.length}/160 characters
+              <span className={`text-xs font-medium ${messageTemplate.length > 500 ? 'text-red-500' : 'text-gray-400'}`}>
+                {messageTemplate.length}/500 characters
               </span>
             </div>
             
@@ -349,6 +422,7 @@ export default function App() {
               <textarea
                 value={messageTemplate}
                 onChange={(e) => setMessageTemplate(e.target.value)}
+                maxLength={500}
                 placeholder="Type your message here... Use {name} for personalization."
                 className="w-full h-40 p-4 bg-gray-50 border border-gray-200 rounded-xl focus:ring-2 focus:ring-[#00A884] focus:border-transparent outline-none transition-all resize-none"
               />

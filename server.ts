@@ -27,7 +27,24 @@ if (!fs.existsSync('uploads')) {
     fs.mkdirSync('uploads');
 }
 
-const upload = multer({ dest: 'uploads/' });
+const diskStorage = multer.diskStorage({
+    destination: 'uploads/',
+    filename: (req, file, cb) => {
+        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+        cb(null, uniqueSuffix + path.extname(file.originalname));
+    }
+});
+
+const uploadDisk = multer({ 
+    storage: diskStorage,
+    limits: { fileSize: 10 * 1024 * 1024 } // 10MB limit for attachments
+});
+
+const storage = multer.memoryStorage();
+const upload = multer({ 
+    storage: storage,
+    limits: { fileSize: 5 * 1024 * 1024 } // 5MB limit
+});
 
 async function startServer() {
     const app = express();
@@ -91,14 +108,35 @@ async function startServer() {
     connectToWhatsApp();
 
     app.use(express.json());
+    app.use('/uploads', express.static('uploads'));
 
     // API Routes
     app.get('/api/status', (req, res) => {
         res.json({ status: connectionStatus, qr: qrCode });
     });
 
-    app.post('/api/upload-csv', upload.single('file'), (req, res) => {
+    app.post('/api/upload-attachment', uploadDisk.single('file'), (req, res) => {
+        const file = (req as any).file;
+        if (!file) return res.status(400).json({ error: 'No file uploaded' });
+        
+        const fileUrl = `/uploads/${file.filename}`;
+        res.json({ 
+            url: fileUrl,
+            name: file.originalname,
+            type: file.mimetype.startsWith('image/') ? 'image' : 'document'
+        });
+    });
+
+    app.post('/api/upload-csv', (req, res, next) => {
         console.log('CSV Upload Request received');
+        upload.single('file')(req, res, (err) => {
+            if (err) {
+                console.error('Multer error:', err);
+                return res.status(400).json({ error: `File upload error: ${err.message}` });
+            }
+            next();
+        });
+    }, (req, res) => {
         const file = (req as any).file;
         if (!file) {
             console.log('No file in request');
@@ -108,22 +146,37 @@ async function startServer() {
         console.log(`Processing file: ${file.originalname}, size: ${file.size}`);
         
         try {
-            const fileContent = fs.readFileSync(file.path, 'utf-8');
+            const fileContent = file.buffer.toString('utf-8');
             
-            // Try to detect delimiter
-            let delimiter = ',';
-            if (fileContent.includes(';') && !fileContent.includes(',')) delimiter = ';';
-            if (fileContent.includes('\t') && !fileContent.includes(',')) delimiter = '\t';
+            // Better delimiter detection
+            const delimiters = [',', ';', '\t', '|'];
+            const counts = delimiters.map(d => ({
+                delimiter: d,
+                count: (fileContent.match(new RegExp(`\\${d}`, 'g')) || []).length
+            }));
+            
+            // Sort by count descending and pick the most frequent one
+            const detected = counts.sort((a, b) => b.count - a.count)[0];
+            const delimiter = detected.count > 0 ? detected.delimiter : ',';
+
+            console.log(`Detected delimiter: "${delimiter}" (count: ${detected.count})`);
+
+            // Common options for loose parsing
+            const parseOptions = {
+                skip_empty_lines: true,
+                trim: true,
+                bom: true,
+                delimiter,
+                relax_column_count: true,
+                skip_records_with_error: true
+            };
 
             // First parse with columns: true to see if we can find headers
             let records = [];
             try {
                 records = parse(fileContent, {
-                    columns: true,
-                    skip_empty_lines: true,
-                    trim: true,
-                    bom: true,
-                    delimiter
+                    ...parseOptions,
+                    columns: true
                 });
             } catch (e) {
                 console.log('Parse with columns:true failed, trying without headers');
@@ -143,9 +196,9 @@ async function startServer() {
                 if (nameKey || phoneKey) {
                     console.log(`Found headers: name=${nameKey}, phone=${phoneKey}`);
                     contacts = records.map((row: any) => {
-                        const rawNumber = phoneKey ? String(row[phoneKey]).replace(/\D/g, '') : '';
+                        const rawNumber = phoneKey ? String(row[phoneKey] || '').replace(/\D/g, '') : '';
                         return {
-                            name: nameKey ? row[nameKey] : 'Unknown',
+                            name: nameKey ? (row[nameKey] || 'Unknown') : 'Unknown',
                             number: rawNumber
                         };
                     });
@@ -154,31 +207,36 @@ async function startServer() {
 
             // Fallback: If no headers found or no contacts extracted, try positional parsing
             if (contacts.length === 0) {
-                console.log('No headers found, falling back to positional parsing');
-                const rawRecords = parse(fileContent, {
-                    columns: false,
-                    skip_empty_lines: true,
-                    trim: true,
-                    bom: true,
-                    delimiter
-                });
+                console.log('No matching headers (Name/Phone) found. Attempting to read columns by position...');
+                try {
+                    const rawRecords = parse(fileContent, {
+                        ...parseOptions,
+                        columns: false
+                    });
 
-                contacts = rawRecords.map((row: any) => {
-                    // Assume first column is name, second is phone
-                    // Or if only one column, assume it's phone
-                    if (row.length >= 2) {
-                        return {
-                            name: row[0] || 'Unknown',
-                            number: String(row[1] || '').replace(/\D/g, '')
-                        };
-                    } else if (row.length === 1) {
-                        return {
-                            name: 'Unknown',
-                            number: String(row[0] || '').replace(/\D/g, '')
-                        };
-                    }
-                    return null;
-                }).filter(Boolean);
+                    contacts = rawRecords.map((row: any, index: number) => {
+                        if (!Array.isArray(row)) return null;
+                        // Skip first row if it looks like headers but we couldn't match them
+                        if (index === 0 && isNaN(Number(String(row[row.length-1]).replace(/\D/g, '')))) {
+                            return null;
+                        }
+                        
+                        if (row.length >= 2) {
+                            return {
+                                name: row[0] || 'Unknown',
+                                number: String(row[1] || '').replace(/\D/g, '')
+                            };
+                        } else if (row.length === 1) {
+                            return {
+                                name: 'Unknown',
+                                number: String(row[0] || '').replace(/\D/g, '')
+                            };
+                        }
+                        return null;
+                    }).filter(Boolean);
+                } catch (e) {
+                    console.error('Positional parse failed:', e);
+                }
             }
 
             // Final filter for valid numbers
@@ -186,25 +244,40 @@ async function startServer() {
             
             console.log(`Extracted ${validContacts.length} valid contacts`);
 
-            if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
             res.json(validContacts);
-        } catch (error) {
+        } catch (error: any) {
             console.error('CSV Parse Error:', error);
-            if (file && fs.existsSync(file.path)) fs.unlinkSync(file.path);
-            res.status(500).json({ error: 'Failed to parse CSV' });
+            res.status(500).json({ error: `Failed to parse CSV: ${error.message}` });
         }
     });
 
     app.post('/api/send-campaign', async (req, res) => {
         const { recipients, messageTemplate, attachments } = req.body;
 
-        if (connectionStatus !== 'open') {
-            return res.status(400).json({ error: 'WhatsApp not connected' });
+        if (connectionStatus !== 'open' || !sock) {
+            return res.status(400).json({ error: 'WhatsApp not connected or session not ready' });
         }
 
         res.json({ status: 'started' });
 
         for (let i = 0; i < recipients.length; i++) {
+            // Check connection status before each message
+            if (connectionStatus !== 'open' || !sock) {
+                const errorMsg = 'Campaign paused: WhatsApp connection lost';
+                io.emit('monitor:log', { 
+                    timestamp: new Date().toISOString(),
+                    type: 'error',
+                    message: errorMsg
+                });
+                io.emit('campaign:progress', { 
+                    index: i, 
+                    status: 'error',
+                    recipient: recipients[i].number,
+                    error: 'Connection Lost'
+                });
+                break; // Stop the campaign
+            }
+
             const recipient = recipients[i];
             const personalizedMessage = messageTemplate.replace(/{name}/g, recipient.name);
             const jid = `${recipient.number}@s.whatsapp.net`;
@@ -233,14 +306,25 @@ async function startServer() {
                         message: `Sending ${attachments.length} attachment(s) to ${recipient.number}`
                     });
                     for (const attachment of attachments) {
+                        let mediaSource: any = { url: attachment.url };
+                        
+                        // If it's a local upload, use the absolute file path
+                        if (attachment.url.startsWith('/uploads/')) {
+                            const fileName = attachment.url.replace('/uploads/', '');
+                            const filePath = path.join(__dirname, 'uploads', fileName);
+                            if (fs.existsSync(filePath)) {
+                                mediaSource = fs.readFileSync(filePath);
+                            }
+                        }
+
                         if (attachment.type === 'image') {
                             await sock.sendMessage(jid, { 
-                                image: { url: attachment.url }, 
+                                image: mediaSource, 
                                 caption: personalizedMessage 
                             });
                         } else if (attachment.type === 'document') {
                             await sock.sendMessage(jid, { 
-                                document: { url: attachment.url }, 
+                                document: mediaSource, 
                                 fileName: attachment.name,
                                 caption: personalizedMessage 
                             });
@@ -278,6 +362,11 @@ async function startServer() {
         }
 
         io.emit('campaign:finished');
+    });
+
+    // Catch-all for API routes that don't match
+    app.all('/api/*', (req, res) => {
+        res.status(404).json({ error: `API route not found: ${req.method} ${req.url}` });
     });
 
     // Vite middleware for development
