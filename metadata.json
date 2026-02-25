@@ -1,5 +1,5 @@
 {
   "name": "WhatsApp Bulk Sender Pro",
-  "description": "A real-time WhatsApp bulk messaging tool with live QR connection, status tracking, and personalization.",
+  "description": "A real-time WhatsApp bulk messaging tool with live QR connection, CSV import, and link management.",
   "requestFramePermissions": []
 }
